@@ -1,0 +1,6 @@
+{
+  "appId": "com.nexora.dailyhub",
+  "appName": "Daily Hub by Nexora",
+  "webDir": "www",
+  "bundledWebRuntime": false
+}
