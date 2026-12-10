@@ -1,0 +1,9 @@
+{
+  "name": "Daily Hub by Nexora",
+  "short_name": "Daily Hub",
+  "description": "All-in-one Habits, Focus Timer, Recipes, Mini Games, Step Counter, BMI & AI Coach by Nexora.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#09090b",
+  "theme_color": "#09090b"
+}
