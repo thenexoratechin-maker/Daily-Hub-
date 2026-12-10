@@ -789,12 +789,12 @@
           </div>
         </div>
 
-        <!-- Automatic Step Tracking Controls -->
+        <!-- Automatic Step Tracking & GPS Run/Walk Controls -->
         <div class="rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 class="text-sm font-semibold text-slate-900">Automatic Step Tracker</h3>
-              <p id="auto-step-status" class="text-xs text-slate-600">Use your phone's motion sensor or Auto-Walk mode to count steps automatically.</p>
+              <h3 class="text-sm font-semibold text-slate-900">Automatic Step &amp; GPS Run Tracker</h3>
+              <p id="auto-step-status" class="text-xs text-slate-600">Filters out hand shakes; counts steady walking or live outdoor GPS km &amp; pace.</p>
             </div>
             <span id="auto-step-badge" class="rounded-full bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 ring-1 ring-slate-200">
               Idle
@@ -809,12 +809,33 @@
               Start Motion Sensor
             </button>
             <button
+              id="gps-toggle-btn"
+              type="button"
+              class="rounded-xl bg-zinc-950 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-zinc-800"
+            >
+              📍 Start GPS Walk/Run
+            </button>
+            <button
               id="autowalk-toggle-btn"
               type="button"
               class="rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100/60"
             >
               Start Auto-Walk
             </button>
+          </div>
+          <div id="gps-live-bar" class="hidden grid-cols-3 gap-2 rounded-xl border border-zinc-200 bg-white p-2.5 text-center text-xs">
+            <div>
+              <div class="text-[10px] font-semibold uppercase text-zinc-400">GPS Distance</div>
+              <div id="gps-dist-display" class="font-bold tabular-nums text-zinc-950">0.00 km</div>
+            </div>
+            <div>
+              <div class="text-[10px] font-semibold uppercase text-zinc-400">Pace</div>
+              <div id="gps-pace-display" class="font-bold tabular-nums text-zinc-950">--:-- /km</div>
+            </div>
+            <div>
+              <div class="text-[10px] font-semibold uppercase text-zinc-400">GPS Burn</div>
+              <div id="gps-cal-display" class="font-bold tabular-nums text-emerald-700">0 kcal</div>
+            </div>
           </div>
         </div>
 
@@ -2927,10 +2948,25 @@
     let sensorCheckTimeout = null;
     let receivedMotionEvent = false;
     let lastStepTimestamp = 0;
-    let lastAccelMag = 9.81;
+    let lastStepInterval = 0;
+    let gravityBaseline = 9.81;
+    let prevLinearAccel = 0;
+    let waitingForValley = false;
+    let rhythmicStreak = 0;
 
     let autoWalkActive = false;
     let autoWalkInterval = null;
+
+    const gpsToggleBtn = document.getElementById('gps-toggle-btn');
+    const gpsLiveBar = document.getElementById('gps-live-bar');
+    const gpsDistDisplay = document.getElementById('gps-dist-display');
+    const gpsPaceDisplay = document.getElementById('gps-pace-display');
+    const gpsCalDisplay = document.getElementById('gps-cal-display');
+    let gpsWatchId = null;
+    let gpsActive = false;
+    let gpsLastPos = null;
+    let gpsStartTime = 0;
+    let gpsDistanceKm = 0;
 
     function incrementAutoSteps(count = 1) {
       healthState.steps = Math.max(0, (Number(healthState.steps) || 0) + count);
@@ -3043,22 +3079,69 @@
 
       receivedMotionEvent = false;
       lastStepTimestamp = 0;
+      lastStepInterval = 0;
+      gravityBaseline = 9.81;
+      prevLinearAccel = 0;
+      waitingForValley = false;
+      rhythmicStreak = 0;
 
       sensorHandler = (event) => {
-        const acc = event.accelerationIncludingGravity || event.acceleration;
-        if (!acc || acc.x === null || acc.y === null || acc.z === null) return;
-        receivedMotionEvent = true;
+        // Prefer pure linear acceleration (gravity already removed by phone sensor)
+        const pureAcc = event.acceleration;
+        const gravAcc = event.accelerationIncludingGravity;
+        let linearAccel = 0;
 
-        const mag = Math.sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
-        const delta = Math.abs(mag - lastAccelMag);
-        lastAccelMag = mag;
+        if (pureAcc && pureAcc.x !== null && pureAcc.y !== null && pureAcc.z !== null) {
+          receivedMotionEvent = true;
+          linearAccel = Math.sqrt(pureAcc.x * pureAcc.x + pureAcc.y * pureAcc.y + pureAcc.z * pureAcc.z);
+        } else if (gravAcc && gravAcc.x !== null && gravAcc.y !== null && gravAcc.z !== null) {
+          receivedMotionEvent = true;
+          const mag = Math.sqrt(gravAcc.x * gravAcc.x + gravAcc.y * gravAcc.y + gravAcc.z * gravAcc.z);
+          gravityBaseline = 0.95 * gravityBaseline + 0.05 * mag;
+          linearAccel = Math.abs(mag - gravityBaseline);
+        } else {
+          return;
+        }
 
         const now = Date.now();
-        if (delta > 2.2 && now - lastStepTimestamp > 330) {
-          lastStepTimestamp = now;
-          incrementAutoSteps(1);
-          autoStepStatusEl.textContent = 'Counting steps from your motion sensor...';
+        const elapsed = now - lastStepTimestamp;
+
+        // Reject violent hand-shake spikes (> 7.5 m/s^2) or impossibly fast shakes (< 380ms)
+        if (linearAccel > 7.5 || (waitingForValley && elapsed < 250 && linearAccel > 3.5)) {
+          rhythmicStreak = 0;
+          lastStepInterval = 0;
+          prevLinearAccel = linearAccel;
+          return;
         }
+
+        // True walking peak (1.6 to 7.0 m/s^2) followed by valley (< 0.6 m/s^2)
+        if (!waitingForValley && linearAccel >= 1.6 && prevLinearAccel < 1.6 && elapsed >= 380) {
+          waitingForValley = true;
+          const inWalkWindow = elapsed >= 380 && elapsed <= 1050;
+          const steadyCadence = lastStepInterval === 0 || Math.abs(elapsed - lastStepInterval) <= 280;
+
+          if (inWalkWindow && steadyCadence) {
+            rhythmicStreak += 1;
+            lastStepInterval = elapsed;
+          } else {
+            rhythmicStreak = 1;
+            lastStepInterval = 0;
+          }
+          lastStepTimestamp = now;
+
+          // Require 5 consecutive steady walking beats before counting (blocks hand waves)
+          if (rhythmicStreak >= 5) {
+            const add = rhythmicStreak === 5 ? 5 : 1;
+            incrementAutoSteps(add);
+            autoStepStatusEl.textContent = 'Steady walking verified — counting steps...';
+          } else {
+            autoStepStatusEl.textContent = `Verifying walking rhythm (${rhythmicStreak}/5)...`;
+          }
+        } else if (waitingForValley && linearAccel < 0.6) {
+          waitingForValley = false;
+        }
+
+        prevLinearAccel = linearAccel;
       };
 
       window.addEventListener('devicemotion', sensorHandler);
@@ -3105,6 +3188,96 @@
       } else {
         startMotionSensor();
       }
+    });
+
+    // Live GPS Walk/Run Distance & Pace Tracker
+    function haversineKm(lat1, lon1, lat2, lon2) {
+      const R = 6371;
+      const dLat = ((lat2 - lat1) * Math.PI) / 180;
+      const dLon = ((lon2 - lon1) * Math.PI) / 180;
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos((lat1 * Math.PI) / 180) *
+          Math.cos((lat2 * Math.PI) / 180) *
+          Math.sin(dLon / 2) *
+          Math.sin(dLon / 2);
+      return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function renderGpsStats() {
+      const elapsedMin = Math.max(0.01, (Date.now() - gpsStartTime) / 60000);
+      const paceMinPerKm = gpsDistanceKm > 0.02 ? elapsedMin / gpsDistanceKm : 0;
+      const mins = Math.floor(paceMinPerKm);
+      const secs = Math.round((paceMinPerKm - mins) * 60);
+      const w = Math.max(25, Number(healthState.weightKg) || 70);
+      const gpsKcal = Math.round(gpsDistanceKm * w * 0.95);
+
+      gpsDistDisplay.textContent = `${gpsDistanceKm.toFixed(2)} km`;
+      gpsPaceDisplay.textContent =
+        paceMinPerKm > 0 && paceMinPerKm < 40
+          ? `${mins}:${String(secs).padStart(2, '0')} /km`
+          : '--:-- /km';
+      gpsCalDisplay.textContent = `${gpsKcal} kcal`;
+    }
+
+    function stopGpsTracker() {
+      if (gpsWatchId !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(gpsWatchId);
+        gpsWatchId = null;
+      }
+      gpsActive = false;
+      gpsToggleBtn.textContent = '📍 Start GPS Walk/Run';
+      autoStepBadgeEl.textContent = 'Idle';
+      autoStepBadgeEl.className = 'rounded-full bg-white px-2.5 py-0.5 text-[11px] font-semibold text-slate-600 ring-1 ring-slate-200';
+    }
+
+    gpsToggleBtn.addEventListener('click', () => {
+      if (gpsActive) {
+        stopGpsTracker();
+        autoStepStatusEl.textContent = `GPS session ended (${gpsDistanceKm.toFixed(2)} km).`;
+        return;
+      }
+
+      if (!navigator.geolocation) {
+        autoStepStatusEl.textContent = 'GPS is not supported in this browser.';
+        return;
+      }
+
+      gpsActive = true;
+      gpsLastPos = null;
+      gpsDistanceKm = 0;
+      gpsStartTime = Date.now();
+      gpsLiveBar.classList.remove('hidden');
+      gpsLiveBar.classList.add('grid');
+      gpsToggleBtn.textContent = '⏹ Stop GPS';
+      autoStepBadgeEl.textContent = 'GPS Live';
+      autoStepBadgeEl.className = 'rounded-full bg-zinc-950 px-2.5 py-0.5 text-[11px] font-semibold text-white';
+      autoStepStatusEl.textContent = 'Acquiring GPS signal for outdoor walk/run...';
+      renderGpsStats();
+
+      gpsWatchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const { latitude, longitude, accuracy } = pos.coords;
+          if (accuracy && accuracy > 35) return; // Ignore noisy GPS jumps
+          if (gpsLastPos) {
+            const deltaKm = haversineKm(gpsLastPos.lat, gpsLastPos.lon, latitude, longitude);
+            if (deltaKm >= 0.004 && deltaKm <= 0.15) {
+              gpsDistanceKm += deltaKm;
+              const strideM = (Math.max(100, Number(healthState.heightCm) || 170) / 100) * 0.414;
+              const estSteps = Math.round((deltaKm * 1000) / strideM);
+              if (estSteps > 0) incrementAutoSteps(estSteps);
+              autoStepStatusEl.textContent = 'GPS tracking active — counting outdoor distance & steps...';
+            }
+          }
+          gpsLastPos = { lat: latitude, lon: longitude };
+          renderGpsStats();
+        },
+        () => {
+          stopGpsTracker();
+          autoStepStatusEl.textContent = 'Location permission denied or GPS unavailable.';
+        },
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
+      );
     });
 
     autoWalkToggleBtn.addEventListener('click', () => {
